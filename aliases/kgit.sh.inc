@@ -140,6 +140,123 @@ kgit_find_dir_with_dot_git() {
     return 1
 }
 
+kgit_find_kgit_submodules() {
+    local -n out_path_ref=${1}; shift
+
+    local dir=${PWD} path up_dir
+    local keep_going=x
+    while true; do
+        path=${dir}/.kgit-submodules
+        if [[ -e ${path} ]]; then
+            break
+        fi
+        up_dir=${dir%/*}
+        if [[ ${#up_dir} = "${#dir}" ]]; then
+            path=''
+            break
+        fi
+        dir=${up_dir}
+    done
+
+    out_path_ref=${path}
+    return 0
+}
+
+kgit_trim_whitespace() {
+    local -n in_out_ref=${1}; shift
+
+    local str
+    while true; do
+        str=${in_out_ref}
+        str=${str#[[:space:]]}
+        str=${str%[[:space:]]}
+        if [[ ${str} = "${in_out_ref}" ]]; then
+            break
+        fi
+        in_out_ref=${str}
+    done
+}
+
+kgit_submodule_update() {
+    local do_full='' do_init=''
+    while [[ ${#} -gt 0 ]]; do
+        case ${1} in
+            -f)
+                do_full=x
+                shift
+                ;;
+            -i)
+                do_init=x
+                shift
+                ;;
+            *)
+                kgit_msg2 'DEVEL ERROR: Unknown flag ${1} passed to kgit_submodule_update'
+                return 1
+                ;;
+        esac
+    done
+
+    local ksu_submodule_path
+
+    kgit_find_kgit_submodules ksu_submodule_path
+    local -A kgit_submodules_map=()
+    local ignore1 ignore2
+    local ksu_path ksu_reference_path line ksu_trimmed
+
+    local -a git_args=() submodule_args=()
+
+    if [[ -n ${ksu_submodule_path} ]]; then
+        while read -r line; do
+            case ${line} in
+                'submodule-path:'*)
+                    ksu_path=${line#'submodule-path:'}
+                    kgit_trim_whitespace ksu_path
+                    ;;
+                'reference-path:'*)
+                    ksu_reference_path=${line#'reference-path:'}
+                    kgit_trim_whitespace ksu_reference_path
+                    ;;
+                '')
+                    if [[ -n ${ksu_path} && -n ${ksu_reference_path} ]]; then
+                        kgit_submodules_map["${ksu_path}"]=${ksu_reference_path}
+                    fi
+                    ksu_path=''
+                    ksu_reference_path=''
+                    ;;
+                *)
+                    ksu_trimmed=${line}
+                    kgit_trim_whitespace ksu_trimmed
+                    if [[ ${ksu_trimmed} != '#'* ]]; then
+                        kgit_msg2 "Invalid line ${line@Q} in ${ksu_submodule_path}"
+                        return 1
+                    fi
+                    ;;
+            esac
+        done < <(cat "${ksu_submodule_path}"; echo)
+
+        local allow_file_proto=''
+        while read -r ignore1 ksu_path ignore2; do
+            ksu_reference_path=${kgit_submodules_map["${ksu_path}"]:-}
+            if [[ -n ${ksu_reference_path} ]]; then
+                git_args+=( -c "submodule.${ksu_path}.url=${ksu_reference_path}" )
+                allow_file_proto=x
+            fi
+        done < <("${kgit_exec[@]}" submodule status)
+        if [[ -n ${allow_file_proto} ]]; then
+            git_args+=( -c protocol.file.allow=always )
+            submodule_args+=( --no-recommend-shallow )
+        fi
+    else
+        if [[ -z ${do_full} ]]; then
+            submodule_args+=( --depth 1 )
+        fi
+    fi
+    if [[ -n ${do_init} ]]; then
+        submodule_args+=( --init )
+    fi
+    "${kgit_exec[@]}" "${git_args[@]}" submodule update "${submodule_args[@]}" || return 1
+}
+
 kgit_verify_remote() {
     local remote=${1}; shift
 
@@ -162,8 +279,9 @@ kgit_verify_remote() {
 kgit_cmd_wt_add() {
     if [[ -n ${KGIT_HELP:-} ]]; then
         kgit_msg2 "kgit ${kgit_cmd} [<flags>] [--] <name>"
-        kgit_msg2 '    creates a branch krnowak/<name>, creates a worktree at location neighbouring the current worktree with passed name and cds to it'
+        kgit_msg2 '    creates a branch krnowak/<name>, creates a worktree at location neighbouring the current worktree with passed name and cds to it, updates submodules'
         kgit_msg2 '    flags:'
+        kgit_msg2 '    -f                 do a full submodule update (instead of --depth 1)'
         kgit_msg2 '    -u <remote>        upstream name used for tracking (defaults to origin)'
         kgit_msg2 '    -s                 track upstream branch with the same name'
         kgit_msg2 '    -o <other_name>    track upstream branch <other_name>'
@@ -172,10 +290,14 @@ kgit_cmd_wt_add() {
     fi
     local top_dir sub_dir
     kgit_find_dir_with_dot_git top_dir sub_dir || return 1
-    local u=origin
+    local u=origin full=''
     local ub track_same track_other use_local
     while [[ ${#} -gt 0 ]]; do
         case ${1} in
+            -f)
+                full=x
+                shift
+                ;;
             -u)
                 u=${2}
                 kgit_verify_remote "${u}" || return 1
@@ -220,6 +342,10 @@ kgit_cmd_wt_add() {
                 ;;
         esac
     done
+    local -a submodule_args=( -i )
+    if [[ -z ${full} ]]; then
+        submodule_args+=( -f )
+    fi
     kgit_req_params_ge 1 "${@}" || {
         kgit_msg2 "'${kgit_cmd}' takes at least one argument, a base name"
         return 1
@@ -244,6 +370,7 @@ kgit_cmd_wt_add() {
     else
         kgit_call cd "${new_dir}" || return 1
     fi
+    kgit_submodule_update "${submodule_args[@]}" || return 1
 }
 
 kgit_cmd_wt_remove() {
@@ -312,9 +439,35 @@ kgit_cmd_amend_head() {
 
 kgit_cmd_merge() {
     if [[ -n ${KGIT_HELP:-} ]]; then
-        kgit_msg2 "kgit ${kgit_cmd}"
+        kgit_msg2 "kgit ${kgit_cmd} <flags>"
         kgit_msg2 '    merges changes from upstream branch to current branch'
+        kgit_msg2 '    flags:'
+        kgit_msg2 '    -f     do a full submodule update (instead of --depth 1)'
         return 0
+    fi
+    local full=''
+    while [[ ${#} -gt 0 ]]; do
+        case ${1} in
+            -f)
+                full=x
+                shift 1
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -*)
+                kgit_msg2 "unknown flag ${1@Q}"
+                return 1
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    local -a submodule_args=()
+    if [[ -z ${full} ]]; then
+        submodule_args+=( -f )
     fi
     kgit_req_params_eq 0 "${@}" || {
         kgit_msg2 "'${kgit_cmd}' takes no arguments"
@@ -327,14 +480,40 @@ kgit_cmd_merge() {
         return 1
     }
     "${kgit_exec[@]}" merge --ff-only "${remote}/${branch}" || return 1
-    "${kgit_exec[@]}" submodule update || return 1
+    kgit_submodule_update "${submodule_args[@]}" || return 1
 }
 
 kgit_cmd_checkout() {
     if [[ -n ${KGIT_HELP:-} ]]; then
-        kgit_msg2 "kgit ${kgit_cmd} <branch>"
+        kgit_msg2 "kgit ${kgit_cmd} <flags> <branch>"
         kgit_msg2 '    checks out <branch> and updates submodules'
+        kgit_msg2 '    flags:'
+        kgit_msg2 '    -f     do a full submodule update (instead of --depth 1)'
         return 0
+    fi
+    local full=''
+    while [[ ${#} -gt 0 ]]; do
+        case ${1} in
+            -f)
+                full=x
+                shift 1
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -*)
+                kgit_msg2 "unknown flag ${1@Q}"
+                return 1
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    local -a submodule_args=()
+    if [[ -z ${full} ]]; then
+        submodule_args+=( -f )
     fi
     kgit_req_params_eq 1 "${0}" || {
         kgit_msg2 "'${kgit_cmd}' takes one argument, a branch name"
@@ -342,7 +521,7 @@ kgit_cmd_checkout() {
     }
     local branch=${1}; shift
     "${kgit_exec[@]}" checkout "${branch}" || return 1
-    "${kgit_exec[@]}" submodule update || return 1
+    "${kgit_exec[@]}" submodule update "${submodule_args[@]}" || return 1
 }
 
 kgit_cmd_fpush() {
